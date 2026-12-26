@@ -2,152 +2,107 @@ Note: this project is mostly vibe-coded and I'm sure there's room for improvemen
 
 # Xaero MapSync
 
-Syncs [Xaero's World Map](https://modrinth.com/mod/xaeros-world-map) region files across multiple players on the same Minecraft server. One player runs the sync server; everyone else runs the client. Explored chunks are merged additively — no player's data can overwrite another's.
+Share your [Xaero's World Map](https://modrinth.com/mod/xaeros-world-map) with the other players on your Minecraft server. One player runs the sync server, everyone runs the client, and everybody ends up with the same map: all chunks anyone has explored, in their latest known state.
 
-## How it works
+## Quick start
 
-```
-Player A ──upload──► Server (golden copy) ──download──► Player B
-Player B ──upload──► Server (golden copy) ──download──► Player A
-```
+You need [Python 3.10 or newer](https://www.python.org/downloads/). Download this repository (**Code → Download ZIP**, or `git clone`), then:
 
-1. Each client builds a manifest (SHA256 + mtime) of its local map files
-2. The server compares it against the golden copy and returns a diff
-3. The client uploads files the server is missing or has stale data for
-4. The server merges uploads additively — chunks the golden already has are never overwritten
-5. The client downloads the merged golden copy, getting everyone else's exploration
+**One person hosts.** Run `start_server.bat` (Windows) or `./start_server.sh` (Linux, macOS). The first start installs what it needs, asks for a port and password, and tells you what to give the others. Forward that TCP port to your computer on your router.
 
-A companion Fabric mod (not in this repo) is signalled to pause Xaero's file writer during downloads, then reload from disk when done.
+**Everyone syncs, including the host.** Run `start_client.bat` or `./start_client.sh`. The first start asks for the server address (the host uses `localhost`) and password, and finds your map folders for you. Leave the window open while you play; it syncs every 30 minutes.
 
-## Requirements
+Everyone should use the same version of Xaero's World Map, since older versions cannot open maps saved by newer ones.
 
-- Python 3.10+
-- The server machine needs a port forwarded and reachable by all players (default: `8765`)
-- [Xaero's World Map](https://modrinth.com/mod/xaeros-world-map) installed in Minecraft
+### Client options
 
-## Setup
+| Command | What it does |
+|---|---|
+| `start_client.bat` | Sync now, then keep syncing |
+| `start_client.bat --once` | Sync once and exit |
+| `start_client.bat --check` | Test address, password and map folder without changing anything |
+| `start_client.bat --setup` | Answer the setup questions again |
 
-### Both machines
+`start_server.bat --setup` does the same for the server.
+
+### Without the start scripts
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/mapsync.git
-cd mapsync
 python -m venv venv
-
-# Windows
-venv\Scripts\activate
-
-# Linux / macOS
-source venv/bin/activate
-
+venv\Scripts\activate              # Linux/macOS: source venv/bin/activate
 pip install -r server/requirements.txt
+python server/server.py            # host
+python client/client.py            # players
 ```
 
----
+## Which version of a chunk wins
 
-### Server
+The server keeps a **golden copy** of the map and merges chunk by chunk.
 
-Copy and edit the server config:
+- A chunk the server does not have is always added. Nothing is ever deleted.
+- If you revisit a place and it has changed, your new version replaces the server's, and the others receive it.
+- If your copy is merely out of date, it never overwrites somebody's newer version. The server remembers which version you last had, so it can tell the difference.
+- If two players both saw a chunk change since they last synced, the most recently saved file wins.
+- The first time you sync a region the server already has, you only fill its gaps, because there is no way to tell whose version is newer.
 
-```bash
-cp server/server.env.example server/server.env
-```
+**Playing while syncing.** Xaero keeps the area around you in memory and may write it back over freshly synced files. MapSync notices that the game is open and does not mistake those leftovers for new exploration. Rejoin the server to see newly synced parts of the map. (With the companion Fabric mod, which is not in this repository, the map pauses and reloads by itself.) While the game is open without that mod, a chunk that changes *back* to exactly how it looked before is not picked up until you see it again after a sync with the game closed.
 
-| Setting | Default | Description |
+## Undoing damage
+
+**Server.** The golden copy is backed up to `server/golden_backups` at startup and every 24 hours, whenever something changed. To go back, stop the server, replace the *contents* of `server/golden` with those of a backup, and start it again. Players' newer versions of those chunks will not flow back in by themselves.
+
+**Client.** Before a sync changes any of your files, the old versions go to a new folder in `client/backups`. To undo that sync, stop the client and copy the folder's contents over your map folder.
+
+## Settings
+
+Setup writes `server/server.env` and `client/client.env`. Every setting is explained in the `.env.example` file next to it. Relative folders are relative to that file.
+
+| Server setting | Default | |
 |---|---|---|
-| `HOST` | `0.0.0.0` | Bind address. Use `0.0.0.0` for internet-accessible, `127.0.0.1` for local testing. |
-| `PORT` | `8765` | Port to listen on. Must be port-forwarded on your router. |
-| `GOLDEN_COPY_DIR` | `./golden` | Where the canonical merged map data is stored. |
-| `BACKUP_DIR` | `./golden_backups` | Timestamped backups of the golden copy, taken on each startup. |
-| `MAX_BACKUPS` | `10` | How many golden backups to keep before pruning old ones. |
+| `HOST` | `0.0.0.0` | Address to listen on; `127.0.0.1` for this computer only |
+| `PORT` | `8765` | Port to listen on |
+| `SYNC_PASSWORD` | none | Password players need. **Without one, anyone who finds the server can change the map** |
+| `GOLDEN_COPY_DIR` | `./golden` | The shared map |
+| `BACKUP_DIR`, `MAX_BACKUPS` | `./golden_backups`, `10` | Where backups go and how many to keep |
+| `BACKUP_INTERVAL_HOURS` | `24` | Time between backups; `0` for only at startup |
+| `MAX_UPLOAD_MB` | `64` | Largest upload accepted |
 
-Start the server:
-
-```bash
-cd server
-python server.py
-```
-
-On first start the server backfills SHA256 sidecar files for any existing golden regions — this is a one-time slow operation. Subsequent starts and all manifest requests are fast.
-
----
-
-### Client
-
-Copy and edit the client config:
-
-```bash
-cp client/client.env.example client/client.env
-```
-
-| Setting | Default | Description |
+| Client setting | Default | |
 |---|---|---|
-| `SERVER_URL` | — | Full URL of the sync server, e.g. `http://yourserver.ddns.net:8765` |
-| `PLAYER_ID` | — | Your Minecraft username. Labels your uploads in the server log. |
-| `MAP_DIR` | — | Path to the Xaero world-map folder for the server you want to sync. See below. |
-| `SYNC_INTERVAL_MINUTES` | `30` | How often to run a full sync cycle. First sync runs immediately on startup. |
-| `BACKUP_DIR` | `./backups` | Local backups of your map folder, taken before every sync cycle. |
-| `MAX_BACKUPS` | `5` | How many local backups to keep. |
-| `MOD_RELOAD_PORT` | `25566` | Port the companion Fabric mod listens on for pause/reload commands. |
-| `MANIFEST_TIMEOUT_SECONDS` | `90` | Seconds to wait for the server to respond to a manifest request. |
+| `SERVER_URL` | | Address of the server, e.g. `http://example.com:8765` |
+| `SYNC_PASSWORD` | none | The server's password |
+| `PLAYER_ID` | `Player` | Your name in the server's log |
+| `MAP_DIR` | | Your map of this server: `.minecraft/xaero/world-map/Multiplayer_<address>` |
+| `SYNC_INTERVAL_MINUTES` | `30` | Time between syncs |
+| `BACKUP_DIR`, `MAX_BACKUPS` | `./backups`, `20` | Where replaced files go and how many syncs to keep |
+| `MOD_RELOAD_PORT` | `25566` | Port of the companion mod |
+| `MANIFEST_TIMEOUT_SECONDS` | `90` | How long to wait for the server to compare maps |
 
-**Finding your `MAP_DIR`:**
+The connection is plain HTTP: the password keeps strangers out, but someone who can watch your network traffic could copy it. Put the server behind an HTTPS reverse proxy if that matters to you.
 
-```
-# Windows
-C:\Users\<you>\AppData\Roaming\.minecraft\xaero\world-map\Multiplayer_yourserver.net
+## Upgrading from the first version
 
-# Linux / macOS
-~/.minecraft/xaero/world-map/Multiplayer_yourserver.net
-```
+Update the server before the clients. Old clients keep working with a server that has no password, but they only fill gaps, as before. Existing `.env` files and golden copies are used as they are, and `*.zip.mtime` and `*.zip.sha256` files are no longer needed. The client's old full backups (`client/backups/backup_*`) are no longer pruned; delete them when you no longer want them.
 
-The folder name matches the server address as it appears in your Minecraft server list.
-
-Start the client:
+## Merging two files by hand
 
 ```bash
-cd client
-python client.py
+python merge_xaero.py --base a.zip --patch b.zip --output merged.zip
 ```
 
----
+Where both files have a chunk, the one from `--patch` is used; add `--keep-base` for the opposite. It needs nothing but Python.
 
-## Merge behaviour
-
-The server maintains a **golden copy** — the union of all players' explored chunks. The merge is strictly additive:
-
-- A client uploads a region → the server copies in any chunks the golden doesn't already have
-- The golden copy can only grow; no single upload can remove or overwrite existing data
-- After merging, the client downloads the updated golden so it gains everyone else's exploration
-
-This means if two players have explored the same chunk differently, the version that arrived at the server first wins for that chunk. The other player's version of that chunk is discarded on upload but received back on download.
-
-## File layout
+## For developers
 
 ```
-server/
-  server.py          — FastAPI sync server
-  merge_regions.py   — Binary region file parser and additive merge logic
-  server.env         — Server config (gitignored; copy from server.env.example)
-  golden/            — Golden copy of all region files (gitignored)
-  golden_backups/    — Timestamped golden backups (gitignored)
-
-client/
-  client.py          — Sync client with manifest cache and mod socket support
-  client.env         — Client config (gitignored; copy from client.env.example)
-  backups/           — Local map backups (gitignored)
-  manifest_cache.json — SHA256 cache so unchanged files aren't re-hashed (gitignored)
+server/server.py          HTTP API, settings, setup
+server/golden_store.py    golden copy, version history, backups, who wins
+server/merge_regions.py   reads, merges and writes Xaero region files
+client/client.py          the whole client
+render_xaero.py           renders a region to PNG (needs Pillow and a BlockLookups.cpp)
+tests/                    python tests/run_all.py
 ```
 
-## Performance
+A sync goes: the client sends the hash of every region file; the server answers which to upload and download; uploads are merged; downloads are first stored next to their destination, then swapped in together. Files the game saved in the meantime are left for the next sync.
 
-With large maps (2000+ region files), building a full manifest by hashing every file on every sync was the main bottleneck.
-
-- **Server**: each region file has a `.zip.sha256` sidecar written at upload time. `build_server_manifest()` reads 64-byte sidecars instead of hashing zip files — scales to any number of regions with negligible I/O.
-- **Client**: `manifest_cache.json` maps each region file to its last-known SHA256 and filesystem mtime. On each sync only files whose mtime changed are re-hashed. After a normal play session this is typically a few dozen files, not thousands.
-
-## Backup and recovery
-
-- The server takes a full backup of the golden directory on each startup, keeping the last `MAX_BACKUPS` snapshots.
-- The client takes a full backup of the local map folder before every sync cycle.
-- To roll back, stop the server, replace `golden/` with a backup folder, and restart.
+`merge_regions.py` reads save versions from 1.0 up to 7.8 and writes 7.8. It refuses anything newer rather than guess.

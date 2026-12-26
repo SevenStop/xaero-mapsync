@@ -17,6 +17,8 @@ manifest_cache.json
 # Xaero sidecar files written by the sync server
 *.zip.mtime
 *.zip.sha256
+*.zip.meta
+*.mapsync-tmp
 
 # Local map data
 Multiplayer_anarchy.ac/

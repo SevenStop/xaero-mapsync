@@ -1,385 +1,683 @@
 #!/usr/bin/env python3
 """
 Xaero MapSync - Client
-Periodically syncs the local Xaero map folder with the central server.
-Signals the companion Fabric mod to pause writes before downloading and
-reload from disk once new files are in place.
 
-Run with: python client.py
-Requires:  pip install requests python-dotenv
+Keeps your Xaero's World Map folder in sync with a MapSync server. Settings
+come from client.env, next to this file.
+
+    python client.py            sync now, then keep syncing
+    python client.py --once     sync once and exit
+    python client.py --check    test the settings without changing anything
+    python client.py --setup    answer the setup questions (again)
 """
 
+import argparse
 import hashlib
+import io
 import json
+import logging
 import os
+import re
 import shutil
 import socket
+import sys
+import threading
 import time
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from typing import Dict
+from typing import Callable, Dict, List, NamedTuple, Optional
+from urllib.parse import quote, urlsplit
 
 import requests
 from dotenv import load_dotenv
+
+HERE = Path(__file__).resolve().parent
+ENV_FILE = HERE / 'client.env'
+RETRY_MINUTES = 2           # after a failed sync, unless the interval is shorter
+TMP_SUFFIX = '.mapsync-tmp'
+
+log = logging.getLogger('mapsync')
+
+
+class SyncError(Exception):
+    """A problem the user should read about; the message says what to do."""
+
 
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
 
-load_dotenv("client.env")
-
-SERVER_URL            = os.getenv("SERVER_URL",            "http://localhost:8765")
-PLAYER_ID             = os.getenv("PLAYER_ID",             "Player")
-MAP_DIR               = Path(os.getenv("MAP_DIR",          ""))
-SYNC_INTERVAL_MINUTES = int(os.getenv("SYNC_INTERVAL_MINUTES", "30"))
-BACKUP_DIR            = Path(os.getenv("BACKUP_DIR",       "./backups"))
-MAX_BACKUPS           = int(os.getenv("MAX_BACKUPS",        "5"))
-MOD_RELOAD_PORT       = int(os.getenv("MOD_RELOAD_PORT",   "25566"))
-MANIFEST_TIMEOUT      = int(os.getenv("MANIFEST_TIMEOUT_SECONDS", "90"))
-MANIFEST_CACHE_PATH   = Path(os.getenv("MANIFEST_CACHE",   "./manifest_cache.json"))
-
-# ---------------------------------------------------------------------------
-# Manifest SHA256 cache — persisted to disk so hashing is skipped for
-# files whose filesystem mtime hasn't changed since the last sync.
-# ---------------------------------------------------------------------------
-
-_manifest_cache: Dict[str, Dict] = {}
+class Config(NamedTuple):
+    server_url: str
+    password: str
+    player_id: str
+    map_dir: Path
+    interval_minutes: int
+    backup_dir: Path
+    max_backups: int
+    mod_port: int
+    manifest_timeout: int
+    state_file: Path
+    parallel: int = 4
 
 
-def load_manifest_cache():
-    global _manifest_cache
-    if MANIFEST_CACHE_PATH.exists():
-        try:
-            _manifest_cache = json.loads(MANIFEST_CACHE_PATH.read_text())
-        except Exception:
-            _manifest_cache = {}
-
-
-def save_manifest_cache():
+def _int_setting(name: str, default: int, lowest: int) -> int:
+    raw = os.getenv(name, '').strip() or str(default)
     try:
-        MANIFEST_CACHE_PATH.write_text(json.dumps(_manifest_cache))
-    except Exception as e:
-        print(f"[Client] WARNING: could not save manifest cache: {e}")
+        value = int(raw)
+    except ValueError:
+        raise SyncError(f'{name} in client.env must be a whole number, not "{raw}".') from None
+    if value < lowest:
+        raise SyncError(f'{name} in client.env must be at least {lowest}.')
+    return value
 
-# ---------------------------------------------------------------------------
-# Backup
-# ---------------------------------------------------------------------------
 
-def backup(map_dir: Path, backup_dir: Path, max_backups: int):
-    """
-    Create a timestamped folder snapshot of the entire map directory.
-    Prune oldest snapshots beyond max_backups.
-    Called BEFORE any upload — guarantees a rollback point every sync cycle.
-    """
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    timestamp   = datetime.now().strftime("%Y%m%d_%H%M%S")
-    backup_path = backup_dir / f"backup_{timestamp}"
+def normalize_url(url: str) -> str:
+    """Accept "example.com" as well as "http://example.com:8765/"."""
+    url = url.strip().rstrip('/')
+    if '://' in url:
+        return url
+    url = 'http://' + url
+    return url if urlsplit(url).port else url + ':8765'
 
-    shutil.copytree(map_dir, backup_path)
-    print(f"[Client] Backup created: {backup_path}")
 
-    # Prune oldest backups beyond MAX_BACKUPS
-    existing = sorted(
-        [p for p in backup_dir.iterdir() if p.is_dir()],
-        key=lambda p: p.stat().st_mtime,
+def check_map_dir(map_dir: Path):
+    """Refuse folders that would sync the wrong thing."""
+    if not map_dir.is_dir():
+        raise SyncError(f'Map folder not found: {map_dir}\n'
+                        'Check MAP_DIR in client.env, or run: python client.py --setup')
+    if any(p.is_dir() and p.name.startswith(('Multiplayer_', 'Realms_'))
+           for p in map_dir.iterdir()):
+        raise SyncError(f'{map_dir} contains the maps of several servers. MAP_DIR must be '
+                        'the folder of one server, such as .../Multiplayer_example.net')
+
+
+def load_config() -> Config:
+    load_dotenv(ENV_FILE, encoding='utf-8-sig')
+    url = os.getenv('SERVER_URL', '').strip()
+    map_dir = os.getenv('MAP_DIR', '').strip()
+    if not url or not map_dir:
+        raise SyncError('SERVER_URL and MAP_DIR must be set in client.env. '
+                        'The easy way: python client.py --setup')
+    config = Config(
+        server_url=normalize_url(url),
+        password=os.getenv('SYNC_PASSWORD', '').strip(),
+        player_id=os.getenv('PLAYER_ID', '').strip() or 'Player',
+        map_dir=Path(map_dir).expanduser(),
+        interval_minutes=_int_setting('SYNC_INTERVAL_MINUTES', 30, 1),
+        backup_dir=HERE / (os.getenv('BACKUP_DIR', '').strip() or 'backups'),
+        max_backups=_int_setting('MAX_BACKUPS', 20, 1),
+        mod_port=_int_setting('MOD_RELOAD_PORT', 25566, 1),
+        manifest_timeout=_int_setting('MANIFEST_TIMEOUT_SECONDS', 90, 1),
+        state_file=HERE / (os.getenv('MANIFEST_CACHE', '').strip() or 'manifest_cache.json'),
     )
-    while len(existing) > max_backups:
-        oldest = existing.pop(0)
-        shutil.rmtree(oldest)
-        print(f"[Client] Pruned old backup: {oldest.name}")
+    check_map_dir(config.map_dir)
+    if config.backup_dir.resolve().is_relative_to(config.map_dir.resolve()):
+        raise SyncError('BACKUP_DIR must not be inside MAP_DIR.')
+    return config
+
+
+def password_token(password: str) -> str:
+    """What we send instead of the password. Same function in server.py."""
+    return hashlib.sha256(b'mapsync:' + password.encode('utf-8')).hexdigest()
+
 
 # ---------------------------------------------------------------------------
-# Manifest
+# Region paths
 # ---------------------------------------------------------------------------
 
-def sha256_of_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+_REGION_NAME = re.compile(r'-?\d{1,7}_-?\d{1,7}\.zip')
+_BAD_CHARS = re.compile(r'[\x00-\x1f<>:"|?*\\]')
+_WINDOWS_DEVICE = re.compile(r'(con|prn|aux|nul|com\d|lpt\d)(\..*)?', re.IGNORECASE)
+_NOT_MAP_DATA = re.compile(r'cache(_\d+)?|\d+_backup_\d+')
 
 
-def build_manifest(map_dir: Path) -> Dict[str, Dict]:
+def is_region_path(rel: str) -> bool:
     """
-    Walk map_dir and build { rel_path: { mtime: float, sha256: str } }
-    for every .zip file. SHA256 is read from _manifest_cache when the
-    file's filesystem mtime matches, avoiding a full re-hash each cycle.
+    True for relative paths like "null/mw$default/caves/3/-1_12.zip".
+    Everything that could escape the map folder is refused.
+    Keep in step with is_region_path in server/golden_store.py.
     """
-    files = {}
-    for zip_path in map_dir.rglob("*.zip"):
-        rel      = zip_path.relative_to(map_dir).as_posix()
-        fs_mtime = zip_path.stat().st_mtime
-        cached   = _manifest_cache.get(rel)
-        if cached and cached.get("fs_mtime") == fs_mtime:
-            sha256 = cached["sha256"]
-        else:
-            sha256 = sha256_of_file(zip_path)
-            _manifest_cache[rel] = {"sha256": sha256, "fs_mtime": fs_mtime}
-        files[rel] = {"mtime": fs_mtime, "sha256": sha256}
-    return files
-
-# ---------------------------------------------------------------------------
-# Mod socket communication
-# ---------------------------------------------------------------------------
-
-def _send_mod_command(command: str) -> bool:
-    """
-    Send a single-line command to the Fabric mod socket.
-    Returns True if the mod replied "ok", False if not running or errored.
-    Failure is always non-fatal — logged and ignored.
-    """
-    try:
-        with socket.create_connection(("localhost", MOD_RELOAD_PORT), timeout=5) as s:
-            s.sendall((command + "\n").encode())
-            response = s.recv(64).decode().strip()
-            print(f"[Client] Mod ← '{command}' → '{response}'")
-            return response == "ok"
-    except ConnectionRefusedError:
-        print("[Client] Mod socket not available (Minecraft not open or mod not loaded).")
+    if not isinstance(rel, str) or len(rel) > 400 or _BAD_CHARS.search(rel):
         return False
-    except Exception as e:
-        print(f"[Client] Mod socket error on '{command}': {e}")
+    *folders, name = rel.split('/')
+    if not _REGION_NAME.fullmatch(name):
         return False
+    return all(
+        part and part[-1] not in '. ' and not _WINDOWS_DEVICE.fullmatch(part)
+        and not _NOT_MAP_DATA.fullmatch(part)
+        for part in folders
+    )
 
-
-def mod_pause() -> bool:
-    """
-    Ask the mod to drain Xaero's pending save queue and pause its file writer.
-    Must be called before copying new files to disk.
-    Returns True if the pause is active.
-    """
-    return _send_mod_command("pause")
-
-
-def mod_reload():
-    """
-    Ask the mod to clear all in-memory region data and reload from disk.
-    Also resumes the writer that was paused by mod_pause().
-    """
-    _send_mod_command("reload")
 
 # ---------------------------------------------------------------------------
-# Transfers
+# State kept between syncs
 # ---------------------------------------------------------------------------
 
-def upload_files(upload_these: list, map_dir: Path) -> set:
+class State:
     """
-    Upload each requested file to the server along with its local mtime.
-    The server will merge it into the golden copy (richer chunk count wins).
-    Returns the set of rel_paths that were successfully uploaded.
+    Per region file:
+      sha256, size, mtime_ns   so unchanged files are not hashed again
+      base                     the server version this file is based on
+      clean                    False if the game may have kept older chunks in
+                               memory when that version was put in place
     """
-    succeeded = set()
-    for rel_path in upload_these:
-        local_path = map_dir / Path(rel_path)
-        if not local_path.exists():
-            print(f"[Client] Upload skipped (file missing locally): {rel_path}")
+
+    def __init__(self, config: Config):
+        self.path = config.state_file
+        # Another map or server means none of this applies.
+        self.owner = {'version': 2, 'map_dir': str(config.map_dir), 'server': config.server_url}
+        self.files: Dict[str, dict] = {}
+        try:
+            saved = json.loads(self.path.read_text('utf-8'))
+            if all(saved.get(k) == v for k, v in self.owner.items()):
+                self.files = saved['files']
+        except (OSError, ValueError, KeyError, AttributeError):
+            pass
+
+    def save(self):
+        tmp = self.path.with_name(self.path.name + '.tmp')
+        try:
+            tmp.write_text(json.dumps({**self.owner, 'files': self.files}), 'utf-8')
+            os.replace(tmp, self.path)
+        except OSError as e:
+            log.warning('Could not save %s: %s', self.path, e)
+
+    def set_file(self, rel: str, sha256: str, st: os.stat_result):
+        self.files.setdefault(rel, {'base': None, 'clean': False}).update(
+            sha256=sha256, size=st.st_size, mtime_ns=st.st_mtime_ns)
+
+    def set_base(self, rel: str, base: str, clean: bool):
+        self.files[rel].update(base=base, clean=clean)
+
+
+def _same_file(entry: Optional[dict], st: os.stat_result) -> bool:
+    return bool(entry) and entry['size'] == st.st_size and entry['mtime_ns'] == st.st_mtime_ns
+
+
+def scan_map(map_dir: Path, state: State) -> tuple:
+    """
+    Update state.files from disk. Returns (regions found, unreadable regions).
+    """
+    found, unreadable = [], set()
+    for path in map_dir.rglob('*.zip'):
+        rel = path.relative_to(map_dir).as_posix()
+        if not is_region_path(rel):
             continue
-        mtime = local_path.stat().st_mtime
         try:
-            with open(local_path, "rb") as f:
-                resp = requests.post(
-                    f"{SERVER_URL}/upload/{rel_path}",
-                    files={"file": (local_path.name, f, "application/zip")},
-                    data={"mtime": str(mtime)},
-                    timeout=120,
-                )
-            resp.raise_for_status()
-            action = resp.json().get("action", "?")
-            print(f"[Client] Uploaded ({action}): {rel_path}")
-            succeeded.add(rel_path)
-        except Exception as e:
-            print(f"[Client] Upload failed for {rel_path}: {e}")
+            st = path.stat()
+            if not _same_file(state.files.get(rel), st):
+                state.set_file(rel, hashlib.sha256(path.read_bytes()).hexdigest(), st)
+            found.append(rel)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            log.warning('Cannot read %s, skipping it this time: %s', rel, e)
+            unreadable.add(rel)
+    for gone in state.files.keys() - set(found) - unreadable:
+        del state.files[gone]
+    return found, unreadable
+
+
+# ---------------------------------------------------------------------------
+# Minecraft
+# ---------------------------------------------------------------------------
+
+def map_in_use(map_dir: Path) -> bool:
+    """True if Minecraft has this map open: Xaero then holds a lock on .lock."""
+    for lock in map_dir.glob('*/*/.lock'):
+        try:
+            with open(lock, 'r+b') as f:
+                if os.name == 'nt':
+                    import msvcrt
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.lockf(f, fcntl.LOCK_UN)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+    return False
+
+
+class Mod:
+    """The optional companion mod, which pauses and reloads Xaero's map."""
+
+    def __init__(self, port: int):
+        self.port = port
+        self.connected = False
+
+    def _send(self, command: str) -> bool:
+        try:
+            with socket.create_connection(('localhost', self.port), timeout=0.5) as s:
+                self.connected = True
+                s.settimeout(30)        # pausing waits for pending saves
+                s.sendall((command + '\n').encode())
+                reply = s.recv(64).decode(errors='replace').strip()
+        except OSError as e:
+            if self.connected:
+                log.warning('Companion mod did not answer "%s": %s', command, e)
+            return False
+        if reply != 'ok':
+            log.warning('Companion mod answered "%s" to "%s"', reply, command)
+        return reply == 'ok'
+
+    def pause(self) -> bool:
+        return self._send('pause')
+
+    def reload(self) -> bool:
+        """Also resumes saving, so call this whenever pause() got through."""
+        return self._send('reload')
+
+
+# ---------------------------------------------------------------------------
+# Server
+# ---------------------------------------------------------------------------
+
+class Server:
+    def __init__(self, config: Config):
+        self.config = config
+        self._local = threading.local()
+
+    def request(self, method: str, path: str, **kwargs) -> requests.Response:
+        session = getattr(self._local, 'session', None)
+        if session is None:
+            session = self._local.session = requests.Session()
+            if self.config.password:
+                session.headers['Authorization'] = 'Bearer ' + password_token(self.config.password)
+        kwargs.setdefault('timeout', 120)
+        try:
+            resp = session.request(method, self.config.server_url + path, **kwargs)
+        except requests.ConnectionError:
+            raise SyncError(f'Cannot reach the server at {self.config.server_url}. '
+                            'Is it running, and is the address right?') from None
+        except requests.Timeout:
+            raise SyncError('The server took too long to answer.') from None
+        except requests.RequestException as e:
+            raise SyncError(f'Request failed: {e}') from None
+        if resp.status_code == 401:
+            raise SyncError('The server refused the password. Check SYNC_PASSWORD in client.env.')
+        return resp
+
+    def json(self, method: str, path: str, **kwargs) -> dict:
+        resp = self.request(method, path, **kwargs)
+        if not resp.ok:
+            raise SyncError(f'Server error: {_reason(resp)}')
+        try:
+            data = resp.json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            raise SyncError(f'{self.config.server_url} does not look like a MapSync server.')
+        return data
+
+    def health(self) -> dict:
+        info = self.json('GET', '/health', timeout=10)
+        if info.get('password_ok') is False:
+            raise SyncError('The server needs a password. Check SYNC_PASSWORD in client.env.'
+                            if not self.config.password else
+                            'The server refused the password. Check SYNC_PASSWORD in client.env.')
+        return info
+
+
+def _reason(resp: requests.Response) -> str:
+    try:
+        return str(resp.json()['detail'])
+    except (ValueError, KeyError, TypeError):
+        return f'HTTP {resp.status_code}'
+
+
+def for_each(items: List[str], work: Callable[[str], None], parallel: int, label: str) -> int:
+    """
+    Run work(item) for every item, a few at a time. A SyncError (server gone,
+    wrong password) stops everything; other failures are logged and skipped.
+    Returns how many succeeded.
+    """
+    done = succeeded = 0
+    step = max(1, len(items) // 10)
+    pool = ThreadPoolExecutor(parallel)
+    try:
+        futures = [(item, pool.submit(work, item)) for item in items]
+        for item, future in futures:
+            try:
+                future.result()
+                succeeded += 1
+            except (OSError, ValueError) as e:
+                log.warning('%s failed for %s: %s', label, item, e)
+            done += 1
+            if done % step == 0 and len(items) > 10:
+                log.info('%s: %d/%d', label, done, len(items))
+    finally:
+        pool.shutdown(cancel_futures=True)
     return succeeded
 
 
-def download_files(download_these: list, map_dir: Path) -> int:
-    """
-    Download each requested file from the server, overwriting local copies.
-    For files the client uploaded, this fetches the merged golden result —
-    the union of the client's exploration and the server's existing data.
-    Returns the number of successful downloads.
-    """
-    succeeded = 0
-    for rel_path in download_these:
-        local_path = map_dir / Path(rel_path)
-        local_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            resp = requests.get(
-                f"{SERVER_URL}/download/{rel_path}",
-                timeout=120,
-                stream=True,
-            )
-            resp.raise_for_status()
-            h = hashlib.sha256()
-            with open(local_path, "wb") as f:
-                for chunk in resp.iter_content(chunk_size=65536):
-                    f.write(chunk)
-                    h.update(chunk)
-            _manifest_cache[rel_path] = {
-                "sha256":   h.hexdigest(),
-                "fs_mtime": local_path.stat().st_mtime,
-            }
-            print(f"[Client] Downloaded: {rel_path}")
-            succeeded += 1
-        except Exception as e:
-            print(f"[Client] Download failed for {rel_path}: {e}")
-    return succeeded
-
 # ---------------------------------------------------------------------------
-# Core sync cycle
+# Sync
 # ---------------------------------------------------------------------------
 
-def sync():
-    """
-    Full sync cycle. Steps:
-      1. Backup local map folder (before touching anything)
-      2. Build local manifest
-      3. POST manifest → get upload_these / download_these diff
-      4. Upload our files to server (server merges into golden copy)
-      5. Pause Xaero's file writer via mod socket
-      6. Download updated/new/merged files from server
-      7. Signal mod to reload from disk (also resumes writer)
-    """
-    print(f"\n[Client] ── Sync starting {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ──")
-
-    if not MAP_DIR or not MAP_DIR.exists():
-        print(f"[Client] ERROR: MAP_DIR not found: {MAP_DIR}")
-        print("[Client] Check MAP_DIR in client.env.")
-        return
-
-    # ── Step 1: Backup ────────────────────────────────────────────────────────
+def sync(config: Config):
+    """One full sync. Raises SyncError if it could not be completed."""
+    check_map_dir(config.map_dir)
+    server = Server(config)
+    state = State(config)
     try:
-        backup(MAP_DIR, BACKUP_DIR, MAX_BACKUPS)
-    except Exception as e:
-        print(f"[Client] Backup failed: {e}")
-        print("[Client] Aborting sync — not safe to proceed without a backup.")
+        _sync(config, server, state)
+    finally:
+        state.save()
+
+
+def _sync(config: Config, server: Server, state: State):
+    map_dir = config.map_dir
+    for leftover in map_dir.rglob('*' + TMP_SUFFIX):
+        leftover.unlink(missing_ok=True)
+
+    game_open = map_in_use(map_dir)
+    found, unreadable = scan_map(map_dir, state)
+    if not game_open:
+        # Nothing is held in memory, so what is on disk is all there is.
+        for rel in found:
+            entry = state.files[rel]
+            if entry['sha256'] == entry['base']:
+                entry['clean'] = True
+
+    diff = server.json('POST', '/manifest', timeout=config.manifest_timeout, json={
+        'player_id': config.player_id,
+        'files': {rel: {'sha256': state.files[rel]['sha256'],
+                        'mtime': state.files[rel]['mtime_ns'] / 1e9} for rel in found},
+    })
+    known = set(found)
+    to_upload = [r for r in diff.get('upload_these', []) if r in known]
+    # Names from the server decide where we write, so check them.
+    to_download = {r for r in diff.get('download_these', [])
+                   if is_region_path(r) and r not in unreadable}
+
+    for rel in known - set(to_upload) - to_download:
+        entry = state.files[rel]
+        if entry['base'] != entry['sha256']:
+            state.set_base(rel, entry['sha256'], clean=not game_open)
+
+    if not to_upload and not to_download:
+        log.info('Already in sync (%d regions).', len(found))
         return
 
-    # ── Step 2: Build manifest ────────────────────────────────────────────────
-    print("[Client] Building local manifest...")
-    manifest = build_manifest(MAP_DIR)
-    print(f"[Client] {len(manifest)} local region file(s) found.")
+    # Upload first: a region may only be overwritten once the server has it.
+    failed = set(to_upload)
 
-    # ── Step 3: Get diff from server ──────────────────────────────────────────
+    def upload(rel: str):
+        path = map_dir / rel
+        entry = state.files[rel]
+        st = path.stat()
+        content = path.read_bytes()
+        sha = hashlib.sha256(content).hexdigest()
+        resp = server.request(
+            'POST', '/upload/' + quote(rel),
+            files={'file': (path.name, content, 'application/zip')},
+            data={'mtime': repr(st.st_mtime), 'player_id': config.player_id,
+                  'base_sha256': entry['base'] or '', 'clean': str(entry['clean']).lower()})
+        if not resp.ok:
+            raise ValueError(_reason(resp))
+        golden = resp.json().get('sha256')
+        state.set_file(rel, sha, st)
+        if golden == sha:
+            state.set_base(rel, sha, clean=not game_open or entry['base'] is not None)
+            to_download.discard(rel)
+        else:
+            to_download.add(rel)
+        failed.discard(rel)
+
+    if to_upload:
+        ok = for_each(to_upload, upload, config.parallel, 'Upload')
+        log.info('Uploaded %d of %d region(s).', ok, len(to_upload))
+
+    wanted = sorted(to_download - failed)
+    if wanted:
+        _download(config, server, state, wanted)
+    if failed:
+        log.warning('%d region(s) could not be uploaded and were left alone.', len(failed))
+
+
+def _download(config: Config, server: Server, state: State, wanted: List[str]):
+    """Fetch everything next to its destination first, then swap it in at once."""
+    map_dir = config.map_dir
+    backup = config.backup_dir / datetime.now().strftime('before_sync_%Y%m%d_%H%M%S')
+    staged: Dict[str, str] = {}
+
+    def fetch(rel: str):
+        resp = server.request('GET', '/download/' + quote(rel))
+        if not resp.ok:
+            raise ValueError(_reason(resp))
+        data = resp.content
+        sha = hashlib.sha256(data).hexdigest()
+        if resp.headers.get('X-MapSync-SHA256', sha) != sha:
+            raise ValueError('download was damaged on the way')
+        _check_region_zip(data)
+        path = map_dir / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.with_name(path.name + TMP_SUFFIX).write_bytes(data)
+        if path.exists():
+            copy = backup / rel
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, copy)
+        staged[rel] = sha
+
     try:
-        resp = requests.post(
-            f"{SERVER_URL}/manifest",
-            json={"player_id": PLAYER_ID, "files": manifest},
-            timeout=MANIFEST_TIMEOUT,
-        )
-        resp.raise_for_status()
-        diff = resp.json()
-    except Exception as e:
-        print(f"[Client] Could not reach server for manifest diff: {e}")
-        return
-
-    upload_these   = diff.get("upload_these",   [])
-    download_these = diff.get("download_these", [])
-    print(f"[Client] Diff → upload: {len(upload_these)}, download: {len(download_these)}")
-
-    if not upload_these and not download_these:
-        print("[Client] Already in sync — nothing to do.")
-        return
-
-    # ── Step 4: Upload first (never lose local exploration) ───────────────────
-    upload_set  = set(upload_these)
-    uploaded_ok = set()
-    if upload_these:
-        print(f"[Client] Uploading {len(upload_these)} file(s)...")
-        uploaded_ok = upload_files(upload_these, MAP_DIR)
-        print(f"[Client] Uploaded {len(uploaded_ok)}/{len(upload_these)} file(s).")
-
-    # ── Step 4b: Second manifest pass ─────────────────────────────────────────
-    # Other clients may have uploaded and merged files while we were uploading.
-    # Re-request the manifest so we catch those concurrent merges.  We only add
-    # pure downloads here (no re-uploads) to avoid an infinite loop.
-    if uploaded_ok:
         try:
-            fresh_manifest = build_manifest(MAP_DIR)
-            resp2 = requests.post(
-                f"{SERVER_URL}/manifest",
-                json={"player_id": PLAYER_ID, "files": fresh_manifest},
-                timeout=MANIFEST_TIMEOUT,
-            )
-            resp2.raise_for_status()
-            diff2 = resp2.json()
-            extra = [
-                p for p in diff2.get("download_these", [])
-                if p not in set(download_these) and p not in upload_set
-            ]
-            if extra:
-                print(f"[Client] {len(extra)} extra file(s) merged concurrently — queuing download.")
-                download_these = download_these + extra
-        except Exception as e:
-            print(f"[Client] Second manifest check failed (non-fatal): {e}")
+            for_each(wanted, fetch, config.parallel, 'Download')
+        finally:
+            if staged:      # keep what we got, even if the server went away
+                _swap_in(config, state, staged)
+    finally:
+        for rel in wanted:
+            path = map_dir / rel
+            path.with_name(path.name + TMP_SUFFIX).unlink(missing_ok=True)
+        prune_backups(config.backup_dir, config.max_backups)
 
-    # Only download a file if it is server-only OR its upload succeeded.
-    # Downloading after a failed upload would overwrite local unique exploration
-    # data with the pre-merge golden, permanently losing that data.
-    safe_to_download = [
-        p for p in download_these
-        if p not in upload_set or p in uploaded_ok
-    ]
 
-    # ── Step 5 & 6 & 7: Pause → download → reload ────────────────────────────
-    if safe_to_download:
-        mod_active = mod_pause()
-        if not mod_active:
-            print("[Client] Mod not active — files will be downloaded but the map")
-            print("[Client] will not reload automatically. Relog to see changes.")
+def _swap_in(config: Config, state: State, staged: Dict[str, str]):
+    mod = Mod(config.mod_port)
+    paused = mod.pause()
+    applied = []
+    busy = 0
+    try:
+        game_open = map_in_use(config.map_dir)
+        for rel, sha in staged.items():
+            path = config.map_dir / rel
+            # The game may have saved this region in the meantime. That is new
+            # exploration the server has not seen, so leave it for next time.
+            try:
+                untouched = _same_file(state.files.get(rel), path.stat())
+            except FileNotFoundError:
+                untouched = rel not in state.files
+            if not untouched or not _replace(path.with_name(path.name + TMP_SUFFIX), path):
+                busy += 1
+                continue
+            state.set_file(rel, sha, path.stat())
+            state.set_base(rel, sha, clean=False)
+            applied.append(rel)
+    finally:
+        reloaded = mod.reload() if mod.connected else False
 
-        print(f"[Client] Downloading {len(safe_to_download)} file(s)...")
-        dl_ok = download_files(safe_to_download, MAP_DIR)
-        print(f"[Client] Downloaded {dl_ok}/{len(safe_to_download)} file(s).")
+    if not game_open or (paused and reloaded):
+        for rel in applied:
+            state.files[rel]['clean'] = True
 
-        if mod_active:
-            mod_reload()
+    log.info('Downloaded %d region(s).', len(applied))
+    if busy:
+        log.info('%d region(s) are in use by the game; they will follow next time.', busy)
+    if game_open and applied and not (paused and reloaded):
+        log.info('Minecraft is open: rejoin the server to see the new parts of the map.')
 
-    save_manifest_cache()
-    print(f"[Client] ── Sync complete ─────────────────────────────────────────────\n")
+
+def _check_region_zip(data: bytes):
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            if 'region.xaero' not in zf.namelist() or zf.testzip():
+                raise ValueError('not a valid region file')
+    except zipfile.BadZipFile:
+        raise ValueError('not a valid region file') from None
+
+
+def _replace(src: Path, dst: Path) -> bool:
+    """os.replace, but patient: on Windows it fails while the game reads dst."""
+    for attempt in range(5):
+        try:
+            os.replace(src, dst)
+            return True
+        except PermissionError:
+            time.sleep(0.05 * (attempt + 1))
+    return False
+
+
+_BACKUP_NAME = re.compile(r'before_sync_\d{8}_\d{6}')
+
+
+def prune_backups(backup_dir: Path, keep: int):
+    """Delete our oldest backups. Folders with any other name are never touched."""
+    if backup_dir.is_dir():
+        ours = sorted(p for p in backup_dir.iterdir()
+                      if p.is_dir() and _BACKUP_NAME.fullmatch(p.name))
+        for old in ours[:-keep]:
+            shutil.rmtree(old, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Setup questions
+# ---------------------------------------------------------------------------
+
+def find_map_folders() -> List[Path]:
+    """Xaero map folders of multiplayer servers, most recently used first."""
+    home = Path.home()
+    data_dirs = [Path(os.environ['APPDATA'])] if os.getenv('APPDATA') else []
+    data_dirs += [home / '.local/share', home / 'Library/Application Support']
+    games = [home / '.minecraft']
+    for data in data_dirs:
+        games += [data / '.minecraft', data / 'minecraft']
+        for pattern in ('PrismLauncher/instances/*/minecraft', 'PrismLauncher/instances/*/.minecraft',
+                        'ModrinthApp/profiles/*', 'com.modrinth.theseus/profiles/*'):
+            games += data.glob(pattern)
+    games += (home / 'curseforge/minecraft/Instances').glob('*')
+    found = set()
+    for game in games:
+        for maps in (game / 'xaero/world-map', game / 'XaeroWorldMap'):
+            found.update(p for p in maps.glob('Multiplayer_*') if p.is_dir())
+    return sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def write_env(template: Path, target: Path, values: dict):
+    """Fill values into the example file, keeping its explanations."""
+    lines = template.read_text('utf-8').splitlines()
+    for key, value in values.items():
+        index = next(i for i, line in enumerate(lines) if line.startswith(f'{key}='))
+        escaped = value.replace('\\', '\\\\').replace("'", "\\'")
+        lines[index] = f"{key}='{escaped}'"
+    target.write_text('\n'.join(lines) + '\n', 'utf-8')
+
+
+def _ask(question: str) -> str:
+    while True:
+        answer = input(question).strip().strip('"')
+        if answer:
+            return answer
+
+
+def _ask_map_folder() -> Path:
+    folders = find_map_folders()
+    if folders:
+        print('\nWhich map do you want to share?')
+        for i, folder in enumerate(folders, 1):
+            print(f'  {i}. {folder.name.removeprefix("Multiplayer_")}   ({folder})')
+        print('Type its number, or the full path of another folder.')
+    else:
+        print('\nNo Xaero map folders found automatically. The folder looks like')
+        print('  .minecraft/xaero/world-map/Multiplayer_yourserver.net')
+    while True:
+        answer = _ask('Map folder: ')
+        if answer.isdigit() and 0 < int(answer) <= len(folders):
+            return folders[int(answer) - 1]
+        try:
+            check_map_dir(Path(answer).expanduser())
+            return Path(answer).expanduser()
+        except SyncError as e:
+            print(f'  {e}')
+
+
+def setup():
+    print('\nMapSync setup. The person running the server can tell you the first two.\n')
+    values = {
+        'SERVER_URL': normalize_url(_ask('Server address (e.g. example.com:8765): ')),
+        'SYNC_PASSWORD': input('Password (Enter if there is none): ').strip(),
+        'PLAYER_ID': _ask('Your Minecraft name: '),
+        'MAP_DIR': _ask_map_folder().as_posix(),
+    }
+    write_env(HERE / 'client.env.example', ENV_FILE, values)
+    print(f'\nSaved to {ENV_FILE}\n')
+
 
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
-def main():
-    print("=" * 60)
-    print("  Xaero MapSync Client")
-    print("=" * 60)
-    print(f"  Player    : {PLAYER_ID}")
-    print(f"  Server    : {SERVER_URL}")
-    print(f"  Map dir   : {MAP_DIR}")
-    print(f"  Interval  : {SYNC_INTERVAL_MINUTES} min")
-    print(f"  Backup dir: {BACKUP_DIR}")
-    print(f"  Max backups: {MAX_BACKUPS}")
-    print(f"  Mod port  : {MOD_RELOAD_PORT}")
-    print(f"  Manifest timeout: {MANIFEST_TIMEOUT}s")
-    print("=" * 60)
+def check(config: Config):
+    info = Server(config).health()
+    regions = sum(1 for p in config.map_dir.rglob('*.zip')
+                  if is_region_path(p.relative_to(config.map_dir).as_posix()))
+    log.info('Server:     %s, %s regions', config.server_url, info.get('golden_regions', '?'))
+    log.info('Map folder: %s, %d regions', config.map_dir, regions)
+    log.info('Minecraft has this map open: %s', 'yes' if map_in_use(config.map_dir) else 'no')
+    log.info('Everything looks good.')
 
-    load_manifest_cache()
 
-    if not MAP_DIR or str(MAP_DIR) == ".":
-        print("[Client] FATAL: MAP_DIR is not set in client.env. Cannot continue.")
-        return
-
-    # Quick health check on startup
-    try:
-        r = requests.get(f"{SERVER_URL}/health", timeout=5)
-        r.raise_for_status()
-        info = r.json()
-        print(f"[Client] Server reachable — golden regions: {info.get('golden_regions', '?')}, "
-              f"backups: {info.get('backups', '?')}")
-    except Exception as e:
-        print(f"[Client] WARNING: Could not reach server ({e}). Will retry on first sync.")
-
-    # Sync immediately on startup, then on the configured interval
-    sync()
+def run_forever(config: Config):
     while True:
-        print(f"[Client] Next sync in {SYNC_INTERVAL_MINUTES} minute(s)...")
-        time.sleep(SYNC_INTERVAL_MINUTES * 60)
-        sync()
+        minutes = config.interval_minutes
+        try:
+            sync(config)
+        except (SyncError, OSError) as e:
+            minutes = min(minutes, RETRY_MINUTES)
+            log.error('Sync failed: %s', e)
+        except Exception:
+            log.exception('Sync failed unexpectedly; please report this')
+        log.info('Next sync in %d minute(s). Press Ctrl+C to stop.', minutes)
+        time.sleep(minutes * 60)
 
 
-if __name__ == "__main__":
+def main():
+    ap = argparse.ArgumentParser(description='Xaero MapSync client')
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument('--once', action='store_true', help='sync once and exit')
+    mode.add_argument('--check', action='store_true', help='test the settings, change nothing')
+    mode.add_argument('--setup', action='store_true', help='(re)create client.env, then exit')
+    args = ap.parse_args()
+
+    # Output may be redirected to a file that cannot hold every character.
+    sys.stdout.reconfigure(errors='replace', line_buffering=True)
+    logging.basicConfig(level=logging.INFO, stream=sys.stdout,
+                        format='%(asctime)s %(message)s', datefmt='%H:%M:%S')
+    try:
+        if args.setup or (not ENV_FILE.exists() and sys.stdin.isatty()):
+            setup()
+            if args.setup:
+                return
+        config = load_config()
+        if args.check:
+            check(config)
+        elif args.once:
+            sync(config)
+        else:
+            log.info('Syncing %s with %s every %d minute(s)',
+                     config.map_dir, config.server_url, config.interval_minutes)
+            run_forever(config)
+    except SyncError as e:
+        sys.exit(f'Error: {e}')
+    except (KeyboardInterrupt, EOFError):
+        print('Stopped.')
+
+
+if __name__ == '__main__':
     main()

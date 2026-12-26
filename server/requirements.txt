@@ -1,16 +1,13 @@
 # =============================================================================
 #  Xaero MapSync — Python dependencies
-#  Install with: pip install -r requirements.txt
-#
-#  The server needs: fastapi, uvicorn, python-dotenv
-#  The client needs: requests, python-dotenv
-#  Install the full file on both machines — it's safe to have all packages
-#  present regardless of whether you're running the server or client.
+#  Everything for both the server and the client.
+#  Players who only run the client can use client/requirements.txt instead.
 # =============================================================================
 
 # Server
 fastapi>=0.110.0
 uvicorn>=0.29.0
+python-multipart>=0.0.9
 
 # Client
 requests>=2.31.0

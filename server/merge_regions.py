@@ -1,233 +1,193 @@
 #!/usr/bin/env python3
 """
-merge_xaero.py – merge two Xaero's World Map .zip region files.
-Patch chunks overwrite base chunks, mirroring Region::mergeCopy() + XaeroMerger.
+Read, merge and write Xaero's World Map region files (the X_Z.zip files).
 
-Usage:
-    python merge_xaero.py --base <base.zip> --patch <patch.zip> --output <out.zip>
+The format follows MapSaveLoad.java in Xaero's World Map (save version 7.8).
+
+Command line:
+    python merge_regions.py --base a.zip --patch b.zip --output merged.zip
+    python merge_regions.py ... --keep-base      only add chunks a.zip lacks
 """
 
 import argparse
-import copy
+import hashlib
+import io
+import os
 import struct
 import sys
 import zipfile
-from dataclasses import dataclass, field
-from typing import Optional
+import zlib
+from typing import Callable, Dict, NamedTuple, Optional, Tuple
 
-# ── Version constants ─────────────────────────────────────────────────────────
-# mirrors XAERO_REGION_VERSION_MAJOR / _MINOR from CMakeLists.txt
-_MAJOR = 7
-_MINOR = 8
+# Newest save version we understand, and the version we always write.
+MAJOR = 7
+MINOR = 8
 
-
-# ── BitView ───────────────────────────────────────────────────────────────────
-# Mirrors C++ BitView<T>: reads bits from an integer, LSB first.
-
-class BitView:
-    __slots__ = ('_v', '_pos')
-
-    def __init__(self, value: int):
-        self._v   = value
-        self._pos = 0
-
-    def get(self, n: int) -> int:
-        v = (self._v >> self._pos) & ((1 << n) - 1)
-        self._pos += n
-        return v
-
-    def peek(self, n: int) -> int:
-        return (self._v >> self._pos) & ((1 << n) - 1)
-
-    def skip(self, n: int):
-        self._pos += n
-
-    def skip_to_next_byte(self):
-        # mirrors: position = ((position >> 3) + 1) << 3
-        self._pos = ((self._pos >> 3) + 1) << 3
+# A full region is about 4 MB unpacked; anything near this is not a map file.
+MAX_REGION_BYTES = 128 * 1024 * 1024
 
 
-# ── BitWriter ─────────────────────────────────────────────────────────────────
-# Mirrors C++ BitWriter<T>: places bits into an integer, LSB first.
-
-class BitWriter:
-    __slots__ = ('_v', '_pos')
-
-    def __init__(self):
-        self._v   = 0
-        self._pos = 0
-
-    def write(self, value: int, n: int):
-        mask = (1 << n) - 1
-        self._v |= (value & mask) << self._pos
-        self._pos += n
-
-    def skip(self, n: int):
-        self._pos += n
-
-    def skip_to_next_byte(self):
-        self._pos = ((self._pos >> 3) + 1) << 3
-
-    def as_u8(self) -> int:
-        return self._v & 0xFF
-
-    def as_u32(self) -> int:
-        return self._v & 0xFFFFFFFF
+class RegionError(ValueError):
+    """The file is not a region we can read safely."""
 
 
-# ── Stream ────────────────────────────────────────────────────────────────────
-# Big-endian binary reader – mirrors ByteInputStream.
+class UnsupportedRegion(RegionError):
+    """Probably a fine region, but from a save version we cannot merge."""
+
+
+# ── Data model ────────────────────────────────────────────────────────────────
+# Everything is immutable, so regions can share chunks and pixels freely.
+
+State = Tuple[str, tuple]           # (block name, sorted ((property, value), ...))
+ChunkPos = Tuple[int, int, int, int]  # (tile x, tile z, chunk x, chunk z)
+
+GRASS_NAME = 'minecraft:grass_block'
+GRASS: State = (GRASS_NAME, ())
+WATER: State = ('minecraft:water', ())
+
+
+class Overlay(NamedTuple):
+    state: State
+    is_water: bool
+    light: int
+    opacity: int
+
+
+class Pixel(NamedTuple):
+    state: State
+    height: int                 # signed 12-bit
+    light: int
+    biome: Optional[str]        # full id, e.g. "terralith:yellowstone"
+    top_height: Optional[int]   # None = same as height
+    overlays: tuple
+
+
+class Chunk(NamedTuple):
+    pixels: tuple               # 256 pixels, index = x * 16 + z
+    interp_ver: int
+    cave_start: int
+    cave_depth: int
+
+
+class Region:
+    """chunks holds only explored chunks. A full region has 1024."""
+
+    def __init__(self, major: int = MAJOR, minor: int = MINOR):
+        self.major = major
+        self.minor = minor
+        self.chunks: Dict[ChunkPos, Chunk] = {}
+
+
+# ── Byte reader ───────────────────────────────────────────────────────────────
 
 class Stream:
-    __slots__ = ('_d', '_p')
+    """Big-endian reader that raises instead of running past the end."""
+    __slots__ = ('d', 'p')
 
-    def __init__(self, data: bytes):
-        self._d = data
-        self._p = 0
-
-    def eof(self) -> bool:
-        return self._p >= len(self._d)
-
-    def peek_byte(self) -> int:
-        return self._d[self._p] if self._p < len(self._d) else -1
-
-    def peek_i32(self) -> int:
-        return struct.unpack_from('>i', self._d, self._p)[0]
-
-    def u8(self) -> int:
-        v = self._d[self._p]; self._p += 1; return v
-
-    def i8(self) -> int:
-        v = struct.unpack_from('>b', self._d, self._p)[0]; self._p += 1; return v
-
-    def i16(self) -> int:
-        v = struct.unpack_from('>h', self._d, self._p)[0]; self._p += 2; return v
-
-    def u16(self) -> int:
-        v = struct.unpack_from('>H', self._d, self._p)[0]; self._p += 2; return v
-
-    def i32(self) -> int:
-        v = struct.unpack_from('>i', self._d, self._p)[0]; self._p += 4; return v
-
-    def u32(self) -> int:
-        v = struct.unpack_from('>I', self._d, self._p)[0]; self._p += 4; return v
-
-    def skip(self, n: int):
-        self._p += n
+    def __init__(self, data: bytes, pos: int = 0):
+        self.d = data
+        self.p = pos
 
     def read(self, n: int) -> bytes:
-        v = self._d[self._p:self._p + n]; self._p += n; return v
+        end = self.p + n
+        if n < 0 or end > len(self.d):
+            raise RegionError('file is truncated or corrupt')
+        out = self.d[self.p:end]
+        self.p = end
+        return out
 
-    def bv32(self) -> BitView:
-        return BitView(self.u32())
+    def u8(self) -> int:
+        return self.read(1)[0]
 
-    def bv8(self) -> BitView:
-        return BitView(self.u8())
+    def u16(self) -> int:
+        return int.from_bytes(self.read(2), 'big')
 
-    def mutf(self) -> str:
-        """Java Modified UTF-8 string (uint16 length prefix)."""
-        n = self.u16()
-        return self.read(n).decode('utf-8', errors='replace') if n else ''
+    def u32(self) -> int:
+        return int.from_bytes(self.read(4), 'big')
 
+    def i32(self) -> int:
+        return int.from_bytes(self.read(4), 'big', signed=True)
 
-# ── NBT reader ────────────────────────────────────────────────────────────────
-# Same minimal reader used by render_xaero.py.
-
-def _nbt_str(s: Stream) -> str:
-    return s.read(s.u16()).decode('utf-8', errors='replace')
+    def string(self) -> str:
+        return self.read(self.u16()).decode('utf-8', errors='surrogateescape')
 
 
-def _nbt_skip(s: Stream, tag: int):
-    if   tag == 1:  s.skip(1)
-    elif tag == 2:  s.skip(2)
-    elif tag in (3, 5): s.skip(4)
-    elif tag in (4, 6): s.skip(8)
-    elif tag == 7:  s.skip(s.i32())
-    elif tag == 8:  s.skip(s.u16())
+# ── NBT ───────────────────────────────────────────────────────────────────────
+
+_NBT_FIXED = {1: 1, 2: 2, 3: 4, 4: 8, 5: 4, 6: 8}
+_NBT_ARRAY = {7: 1, 11: 4, 12: 8}
+
+
+def _nbt_skip(s: Stream, tag: int, depth: int = 0):
+    if depth > 32:
+        raise RegionError('block data is nested too deeply')
+    if tag in _NBT_FIXED:
+        s.read(_NBT_FIXED[tag])
+    elif tag in _NBT_ARRAY:
+        s.read(s.i32() * _NBT_ARRAY[tag])
+    elif tag == 8:
+        s.read(s.u16())
     elif tag == 9:
-        et = s.u8(); count = s.i32()
-        for _ in range(count): _nbt_skip(s, et)
+        item, count = s.u8(), s.i32()
+        if item == 0 and count > 0:
+            raise RegionError('invalid list in block data')
+        for _ in range(count):
+            _nbt_skip(s, item, depth + 1)
     elif tag == 10:
-        while True:
-            t = s.u8()
-            if t == 0: break
-            _nbt_str(s)
-            _nbt_skip(s, t)
-    elif tag == 11: s.skip(s.i32() * 4)
-    elif tag == 12: s.skip(s.i32() * 8)
+        while (t := s.u8()) != 0:
+            s.string()
+            _nbt_skip(s, t, depth + 1)
+    else:
+        raise RegionError(f'unknown NBT tag {tag}')
 
 
-def read_block_nbt(s: Stream) -> tuple:
-    """Returns (name: str, props: dict[str, str])."""
-    assert s.u8() == 10, "expected TAG_Compound"
-    s.skip(s.u16())   # compound name (always empty)
-    name = ''
-    props = {}
-    while True:
-        t = s.u8()
-        if t == 0:
-            break
-        key = _nbt_str(s)
+def _read_block_nbt(s: Stream) -> Tuple[str, dict]:
+    if s.u8() != 10:
+        raise RegionError('expected a block state')
+    s.string()                      # root name, always empty
+    name, props = '', {}
+    while (t := s.u8()) != 0:
+        key = s.string()
         if t == 8:
-            val = _nbt_str(s)
+            value = s.string()
             if key == 'Name':
-                name = val
-        elif t == 10:   # Properties sub-compound
-            while True:
-                pt = s.u8()
-                if pt == 0: break
-                pk = _nbt_str(s)
-                if pt == 8: props[pk] = _nbt_str(s)
-                else: _nbt_skip(s, pt)
+                name = value
+        elif t == 10 and key == 'Properties':
+            while (pt := s.u8()) != 0:
+                pk = s.string()
+                if pt == 8:
+                    props[pk] = s.string()
+                else:
+                    _nbt_skip(s, pt)
         else:
             _nbt_skip(s, t)
     return name, props
 
 
-# ── NBT writer ────────────────────────────────────────────────────────────────
-# Mirrors writeNBT() in RegionTools.cpp.
-
-def _write_nbt_str(buf: bytearray, s: str):
-    enc = s.encode('utf-8')
-    buf += struct.pack('>H', len(enc))
-    buf += enc
+def _string_bytes(text: str) -> bytes:
+    enc = text.encode('utf-8', errors='surrogateescape')
+    return struct.pack('>H', len(enc)) + enc
 
 
-def write_block_nbt(buf: bytearray, name: str, props: dict):
-    buf.append(10)                  # TAG_Compound
-    buf += struct.pack('>H', 0)     # unnamed root
-    buf.append(8)                   # TAG_String "Name"
-    _write_nbt_str(buf, 'Name')
-    _write_nbt_str(buf, name)
+def _block_nbt_bytes(state: State) -> bytes:
+    name, props = state
+    out = [b'\x0a\x00\x00\x08', _string_bytes('Name'), _string_bytes(name)]
     if props:
-        buf.append(10)              # TAG_Compound "Properties"
-        _write_nbt_str(buf, 'Properties')
-        for k, v in props.items():
-            buf.append(8)
-            _write_nbt_str(buf, k)
-            _write_nbt_str(buf, v)
-        buf.append(0)               # TAG_End (Properties)
-    buf.append(0)                   # TAG_End (root)
+        out += [b'\x0a', _string_bytes('Properties')]
+        for k, v in props:
+            out += [b'\x08', _string_bytes(k), _string_bytes(v)]
+        out.append(b'\x00')
+    out.append(b'\x00')
+    return b''.join(out)
 
 
-# ── MUTF write helper ─────────────────────────────────────────────────────────
-# Mirrors ByteOutputStream::writeMUTF. For ASCII biome names length == byte count.
-
-def _write_mutf(buf: bytearray, s: str):
-    enc = s.encode('utf-8')
-    buf += struct.pack('>H', len(enc))
-    buf += enc
-
-
-# ── Name helpers ──────────────────────────────────────────────────────────────
+# ── Upgrading old save versions ───────────────────────────────────────────────
+# Mirrors OldFormatSupport.java.
 
 def _strip(name: str) -> str:
-    """mirrors xaero::stripName – removes 'minecraft:' prefix."""
-    return name[10:] if len(name) > 10 and name[9] == ':' else name
+    """Drop the "minecraft:" prefix. Other namespaces must be left alone."""
+    return name[10:] if name.startswith('minecraft:') else name
 
-
-# ── Legacy tables ─────────────────────────────────────────────────────────────
-# mirrors getBiomeFromID() and fixBiome() in LegacyCompatibility.cpp
 
 _BIOME_ID_TABLE = {
     0:"ocean",1:"plains",2:"desert",3:"mountains",4:"forest",5:"taiga",
@@ -281,11 +241,19 @@ _BIOME_FIX = {
     "wooded_badlands_plateau":"wooded_badlands","wooded_hills":"forest",
     "wooded_mountains":"windswept_forest","lofty_peaks":"jagged_peaks",
     "snowcapped_peaks":"frozen_peaks",
+    "deep_warm_ocean":"warm_ocean",
 }
 
 
-def _biome_from_id(bid: int) -> str:
-    return _BIOME_ID_TABLE.get(bid, '') or 'plains'
+def _fix_biome(name: str, major: int) -> str:
+    short = _strip(name)
+    if major < 6 and short != name:
+        return 'minecraft:' + _BIOME_FIX.get(short, short)
+    return name
+
+
+def _biome_from_id(bid: int, major: int) -> str:
+    return _fix_biome('minecraft:' + _BIOME_ID_TABLE.get(bid, 'plains'), major)
 
 
 def _convert_nbt(name: str, props: dict, major: int) -> tuple:
@@ -322,540 +290,404 @@ def _convert_nbt(name: str, props: dict, major: int) -> tuple:
     return name, props
 
 
-# ── Data classes ──────────────────────────────────────────────────────────────
-
-@dataclass
-class Overlay:
-    name: str
-    props: dict
-    light: int
-    opacity: Optional[int]  # None = not set; mirrors std::optional<std::int32_t>
-
-
-@dataclass
-class Pixel:
-    name: str
-    props: dict
-    height: int                    # 12-bit signed; mirrors std::int16_t
-    light: int                     # 4-bit; mirrors std::uint8_t
-    biome: Optional[str]           # stripped (no minecraft:); mirrors optional biome
-    top_height: Optional[int]      # uint8; mirrors std::optional<std::uint8_t>
-    overlays: list = field(default_factory=list)
-
-
-@dataclass
-class Chunk:
-    pixels: Optional[list] = None  # 16x16 list[list[Pixel]]; None = not populated
-    chunk_interp_ver: int = 0      # mirrors chunkInterpretationVersion (int8)
-    cave_start: int = 0            # mirrors caveStart (int32)
-    cave_depth: int = 0            # mirrors caveDepth (int8)
-
-
-@dataclass
-class TileChunk:
-    chunks: Optional[list] = None  # 4x4 list[list[Chunk]]; None = not populated
-
-
-@dataclass
-class Region:
-    tile_chunks: list = field(
-        default_factory=lambda: [[TileChunk() for _ in range(8)] for _ in range(8)]
-    )
-    major: int = _MAJOR
-    minor: int = _MINOR
-
-
 # ── Parser ────────────────────────────────────────────────────────────────────
 
-def parse_region(data: bytes) -> Region:
-    """
-    Mirrors parseRegion(std::istream&, nullptr) from RegionTools.cpp.
-    Parses without lookups, preserving all data for round-trip serialization.
-    """
-    s      = Stream(data)
-    region = Region()
-    major  = 0
-    minor  = 0
-    is115  = False
+# Pixel flag bits
+_NOT_GRASS   = 1 << 0
+_HAS_OVERLAY = 1 << 1
+_HAS_SLOPE   = 1 << 4
+_HEIGHT_BYTE = 1 << 6     # height is a separate byte (old versions)
+_HAS_BIOME   = 1 << 20
+_NEW_STATE   = 1 << 21
+_NEW_BIOME   = 1 << 22
+_BIOME_INT   = 1 << 23
+_HAS_TOP     = 1 << 24
+# Overlay flag bits
+_OV_NOT_WATER = 1 << 0
+_OV_NEW_STATE = 1 << 10
 
-    if s.peek_byte() == 255:
-        s.skip(1)
-        major = s.i16()
-        minor = s.i16()
-        if major == 2 and minor >= 5:
-            is115 = (s.u8() == 1)
 
-    region.major = major
-    region.minor = minor
+class _PixelReader:
+    """Reads pixels one by one, keeping the block and biome palettes."""
 
-    use_ctypes = (minor < 5) or (major <= 2 and not is115)
+    def __init__(self, s: Stream, major: int, minor: int, is115: bool):
+        self.s = s
+        self.major = major
+        self.minor = minor
+        self.color_types = minor < 5 or (major <= 2 and not is115)
+        self.current = major == MAJOR and minor == MINOR
+        self.states = []
+        self.biomes = []
+        self.cache: Dict[bytes, Pixel] = {}
 
-    state_pal = []   # list of (name, props)
-    biome_pal = []   # list of str
+    def _state(self, is_new: bool) -> State:
+        if not is_new:
+            return self.states[self.s.u32()]
+        name, props = _read_block_nbt(self.s)
+        if self.major < 7:
+            name, props = _convert_nbt(name, props, self.major)
+        state = (name, tuple(sorted(props.items())))
+        self.states.append(state)
+        return state
 
-    for _ in range(64):   # at most 64 tile-chunks per region
-        if s.eof():
-            break
+    def _cache_key(self) -> Optional[bytes]:
+        """
+        The raw bytes of the next pixel, if they always mean the same pixel:
+        that is when they only refer to palette entries already read.
+        """
+        d, p = self.s.d, self.s.p
+        unpack = struct.unpack_from
+        par = unpack('>I', d, p)[0]
+        if par & (_NEW_STATE | _NEW_BIOME | _HEIGHT_BYTE):
+            return None
+        q = p + 4
+        if par & _NOT_GRASS:
+            q += 4
+        if par & _HAS_TOP:
+            q += 1
+        if par & _HAS_OVERLAY:
+            count = d[q]
+            q += 1
+            for _ in range(count):
+                op = unpack('>I', d, q)[0]
+                if op & (_OV_NEW_STATE | 4):
+                    return None
+                q += 8 if op & _OV_NOT_WATER else 4
+        if par & _HAS_BIOME:
+            q += 4
+        return d[p:q] if q <= len(d) else None
 
-        coords = s.bv8()
-        tile_z = coords.get(4)
-        tile_x = coords.get(4)
+    def next(self) -> Pixel:
+        if not self.current:
+            return self._parse()
+        key = self._cache_key()
+        if key is None:
+            return self._parse()
+        pixel = self.cache.get(key)
+        if pixel is None:
+            pixel = self.cache[key] = self._parse()
+        else:
+            self.s.p += len(key)
+        return pixel
 
-        tile         = region.tile_chunks[tile_x][tile_z]
-        tile.chunks  = [[Chunk() for _ in range(4)] for _ in range(4)]
+    def _parse(self) -> Pixel:
+        s, major, minor = self.s, self.major, self.minor
+        par = s.u32()
 
+        if par & _NOT_GRASS:
+            state = self._state(bool(par & _NEW_STATE))
+        else:
+            state = GRASS
+
+        if par & _HEIGHT_BYTE:
+            height = s.u8()
+        else:
+            high = par >> (25 if minor >= 4 else 24)
+            height = (par >> 12 & 0xFF) | (high & 0xF) << 8
+            if height & 0x800:
+                height -= 0x1000
+
+        top_height = s.u8() if minor >= 4 and par & _HAS_TOP else None
+
+        overlays = ()
+        if par & _HAS_OVERLAY:
+            overlays = tuple([self._overlay() for _ in range(s.u8())])
+
+        color_type = par >> 2 & 3 if self.color_types else 0
+        if color_type == 3:
+            s.read(4)
+        biome = None
+        if color_type in (1, 2) or par & _HAS_BIOME:
+            biome = self._biome(par)
+
+        if minor == 2 and par & _HAS_SLOPE:
+            s.read(1)
+
+        return Pixel(state, height, par >> 8 & 0xF, biome, top_height, overlays)
+
+    def _overlay(self) -> Overlay:
+        s, minor = self.s, self.minor
+        op = s.u32()
+        is_water = not op & _OV_NOT_WATER
+        state = WATER if is_water else self._state(bool(op & _OV_NEW_STATE))
+        if minor < 1 and op & 2:
+            s.read(4)
+        if (self.color_types and op >> 8 & 3 == 2) or op & 4:
+            s.read(4)
+        if minor >= 8:
+            opacity = op >> 11 & 0xF
+        elif op & 8:
+            opacity = max(0, min(s.i32(), 15))
+        else:
+            opacity = 1             # the mod's default
+        return Overlay(state, is_water, op >> 4 & 0xF, opacity)
+
+    def _biome(self, par: int) -> str:
+        s, major = self.s, self.major
+        if major < 4:
+            bid = s.u8()
+            if self.minor >= 3 and bid == 255:
+                bid = s.i32()
+            return _biome_from_id(bid, major)
+        if not par & _NEW_BIOME:
+            return self.biomes[s.u32()]
+        if par & _BIOME_INT:
+            biome = _biome_from_id(s.i32(), major)
+        else:
+            biome = _fix_biome(s.string(), major)
+        self.biomes.append(biome)
+        return biome
+
+
+def _parse(data: bytes) -> Region:
+    s = Stream(data)
+    if not data:
+        raise RegionError('file is empty')
+    if data[0] != 255:
+        raise UnsupportedRegion('this region uses a pre-1.13 save format that cannot be '
+                                'merged; open the area in game once to upgrade it')
+    s.read(1)
+    major, minor = s.u16(), s.u16()
+    if major > MAJOR or minor > MINOR:
+        raise UnsupportedRegion(f'save version {major}.{minor} is newer than the supported '
+                                f'{MAJOR}.{MINOR}; MapSync needs an update')
+    if major == 0:
+        raise UnsupportedRegion('this region uses a pre-1.13 save format that cannot be merged')
+    is115 = major == 2 and minor >= 5 and s.u8() == 1
+
+    region = Region(major, minor)
+    reader = _PixelReader(s, major, minor, is115)
+    seen_tiles = set()
+    end = len(data)
+
+    while s.p < end:
+        coords = s.u8()
+        tx, tz = coords >> 4, coords & 0xF
+        if tx > 7 or tz > 7 or coords in seen_tiles:
+            raise RegionError('invalid or repeated tile position')
+        seen_tiles.add(coords)
         for cx in range(4):
             for cz in range(4):
-                chunk = tile.chunks[cx][cz]
-
-                if s.peek_i32() == -1:
-                    s.skip(4)
-                    continue   # chunk not populated
-
-                chunk.pixels = [[None] * 16 for _ in range(16)]
-
-                for px in range(16):
-                    for pz in range(16):
-                        par = s.bv32()
-
-                        not_grass = par.get(1)
-                        has_ov    = par.get(1)
-                        ctype     = par.peek(2) if use_ctypes else 0
-                        par.skip(2)
-
-                        if minor == 2:
-                            has_slope = par.get(1)
-                        else:
-                            par.skip(1)
-                            has_slope = False
-
-                        par.skip(1)                  # ignored bit
-                        h_in_par  = not par.get(1)   # stored inverted
-                        par.skip_to_next_byte()
-
-                        light = par.get(4)
-                        if h_in_par:
-                            h_low = par.get(8)
-                        else:
-                            par.skip(8)
-                            h_low = 0
-
-                        has_biome = par.get(1)
-                        new_state = par.get(1)
-                        new_biome = par.get(1)
-                        biome_int = par.get(1)
-                        top_diff  = par.get(1) if minor >= 4 else False
-
-                        if h_in_par:
-                            h_high = par.get(4)
-                            height = (h_low | (h_high << 8)) & 0x0FFF
-                            if height & 0x0800:   # sign-extend 12-bit
-                                height -= 0x1000
-                        else:
-                            height = 0
-
-                        # ── block state ───────────────────────────────────────
-                        if not_grass:
-                            if major == 0:
-                                s.i32()   # legacy numeric state id (no lookup table)
-                                name, props = 'minecraft:air', {}
-                            elif new_state:
-                                name, props = read_block_nbt(s)
-                                if major < 7:
-                                    name, props = _convert_nbt(name, props, major)
-                                state_pal.append((name, props))
-                            else:
-                                name, props = state_pal[s.i32()]
-                        else:
-                            name, props = 'minecraft:grass_block', {}
-
-                        if not h_in_par:
-                            height = s.u8()
-
-                        top_height = None
-                        if top_diff:
-                            top_height = s.u8()
-
-                        # ── overlays ──────────────────────────────────────────
-                        overlays = []
-                        if has_ov:
-                            for _ in range(s.u8()):
-                                op = s.bv32()
-                                is_water = not op.get(1)
-                                leg_opac = op.get(1)
-                                cust_col = op.get(1)
-                                has_opac = op.get(1)
-                                ov_light = op.get(4)
-                                if use_ctypes:
-                                    ov_ctype = op.get(2)
-                                else:
-                                    op.skip(2)
-                                    ov_ctype = 0
-                                new_ov   = op.get(1)
-                                ov_opacity = op.get(4) if minor >= 8 else None
-
-                                if is_water:
-                                    on, op2 = 'minecraft:water', {}
-                                elif major == 0:
-                                    s.i32()
-                                    on, op2 = 'minecraft:air', {}
-                                elif new_ov:
-                                    on, op2 = read_block_nbt(s)
-                                    if major < 7:
-                                        on, op2 = _convert_nbt(on, op2, major)
-                                    state_pal.append((on, op2))
-                                else:
-                                    on, op2 = state_pal[s.u32()]
-
-                                if minor < 1 and leg_opac:
-                                    s.skip(4)
-                                if ov_ctype == 2 or cust_col:
-                                    s.skip(4)
-                                if minor < 8 and has_opac:
-                                    ov_opacity = s.i32()
-
-                                overlays.append(Overlay(on, op2, ov_light, ov_opacity))
-
-                        # ── biome ─────────────────────────────────────────────
-                        biome_name = None
-                        if use_ctypes and ctype == 3:   # CUSTOM_BIOME
-                            s.skip(4)
-                        if (use_ctypes and ctype in (1, 2)) or has_biome:
-                            if major < 4:
-                                bb  = s.u8()
-                                bid = s.i32() if minor >= 3 and bb >= 255 else bb
-                                biome_name = _biome_from_id(bid)
-                                if major < 6:
-                                    biome_name = _BIOME_FIX.get(biome_name, biome_name)
-                            else:
-                                if new_biome:
-                                    if biome_int:
-                                        bid = s.i32()
-                                        biome_name = _biome_from_id(bid)
-                                        if major < 6:
-                                            biome_name = _BIOME_FIX.get(biome_name, biome_name)
-                                    else:
-                                        raw = s.mutf()
-                                        biome_name = _strip(raw)
-                                        if major < 6:
-                                            biome_name = _BIOME_FIX.get(biome_name, biome_name)
-                                    biome_pal.append(biome_name)
-                                else:
-                                    biome_name = biome_pal[s.u32()]
-
-                        if minor == 2 and has_slope:
-                            s.skip(1)
-
-                        chunk.pixels[px][pz] = Pixel(
-                            name=name, props=props,
-                            height=height, light=light,
-                            biome=biome_name, top_height=top_height,
-                            overlays=overlays,
-                        )
-
-                # chunk metadata (written at end of chunk's 16x16 pixels)
-                if minor >= 4:
-                    chunk.chunk_interp_ver = s.i8()
-                if minor >= 6:
-                    chunk.cave_start = s.i32()
-                    if minor >= 7:
-                        chunk.cave_depth = s.i8()
-
+                if data[s.p:s.p + 4] == b'\xff\xff\xff\xff':
+                    s.p += 4
+                    continue
+                pixels = tuple([reader.next() for _ in range(256)])
+                interp = s.u8() if minor >= 4 else 0
+                cave_start = s.i32() if minor >= 6 else 0
+                # 32 is what the mod assumes for saves without a depth
+                cave_depth = s.u8() if minor >= 7 else (32 if minor >= 6 else 0)
+                region.chunks[tx, tz, cx, cz] = Chunk(pixels, interp, cave_start, cave_depth)
     return region
 
 
-# ── Merge ─────────────────────────────────────────────────────────────────────
-
-def merge_copy(base: Region, patch: Region):
-    """
-    Mirrors Region::mergeCopy(const Region&).
-    For every populated chunk in patch, copies it into base (overwriting).
-    Both regions remain valid after the merge.
-    """
-    for tx in range(8):
-        for tz in range(8):
-            patch_tile = patch.tile_chunks[tx][tz]
-            if patch_tile.chunks is None:
-                continue
-            for cx in range(4):
-                for cz in range(4):
-                    patch_chunk = patch_tile.chunks[cx][cz]
-                    if patch_chunk.pixels is None:
-                        continue
-                    # allocate base tile on demand (mirrors tileChunk.allocateChunks())
-                    base_tile = base.tile_chunks[tx][tz]
-                    if base_tile.chunks is None:
-                        base_tile.chunks = [[Chunk() for _ in range(4)] for _ in range(4)]
-                    # deep-copy so both regions remain independent
-                    base_tile.chunks[cx][cz] = copy.deepcopy(patch_chunk)
-
-
-def merge_copy_additive(base: Region, patch: Region):
-    """
-    Additive merge: only copies chunks from patch that base does not already
-    have.  Existing base chunks are never overwritten.
-
-    Use this when base is the authoritative golden copy and patch is a client
-    upload.  This guarantees the golden can only grow — a client upload can
-    contribute new exploration but can never degrade merged data that is
-    already stored for a chunk position.
-    """
-    for tx in range(8):
-        for tz in range(8):
-            patch_tile = patch.tile_chunks[tx][tz]
-            if patch_tile.chunks is None:
-                continue
-            for cx in range(4):
-                for cz in range(4):
-                    patch_chunk = patch_tile.chunks[cx][cz]
-                    if patch_chunk.pixels is None:
-                        continue
-                    base_tile = base.tile_chunks[tx][tz]
-                    if base_tile.chunks is None:
-                        base_tile.chunks = [[Chunk() for _ in range(4)] for _ in range(4)]
-                    # Only add if the golden doesn't already have this chunk
-                    if base_tile.chunks[cx][cz].pixels is None:
-                        base_tile.chunks[cx][cz] = copy.deepcopy(patch_chunk)
+def parse_region(data: bytes) -> Region:
+    """Parse the contents of region.xaero. Raises RegionError if it is unusable."""
+    try:
+        return _parse(data)
+    except RegionError:
+        raise
+    except (IndexError, struct.error) as e:
+        raise RegionError(f'file is truncated or corrupt ({e})') from e
 
 
 # ── Serializer ────────────────────────────────────────────────────────────────
 
-def _state_eq(a: tuple, b: tuple) -> bool:
-    """Mirrors BlockState::operator==: compare name and properties."""
-    return a[0] == b[0] and a[1] == b[1]
+class _PixelWriter:
+    def __init__(self):
+        self.states: Dict[State, int] = {}
+        self.biomes: Dict[str, int] = {}
+        # id(pixel) -> bytes. Safe because the regions being written keep
+        # every pixel alive for as long as this writer is used.
+        self.cache: Dict[int, bytes] = {}
+
+    def _state_ref(self, state: State) -> Tuple[bool, bytes]:
+        index = self.states.get(state)
+        if index is not None:
+            return False, struct.pack('>I', index)
+        self.states[state] = len(self.states)
+        return True, _block_nbt_bytes(state)
+
+    def write(self, pixel: Pixel) -> bytes:
+        cached = self.cache.get(id(pixel))
+        if cached is not None:
+            return cached
+
+        state, height, light, biome, top_height, overlays = pixel
+        par = (light & 0xF) << 8 | (height & 0xFF) << 12 | (height >> 8 & 0xF) << 25
+        body = []
+        any_new = False
+
+        if state[0] != GRASS_NAME:
+            par |= _NOT_GRASS
+            new, ref = self._state_ref(state)
+            if new:
+                par |= _NEW_STATE
+                any_new = True
+            body.append(ref)
+        if top_height is not None:
+            par |= _HAS_TOP
+            body.append(bytes((top_height & 0xFF,)))
+        if overlays:
+            par |= _HAS_OVERLAY
+            body.append(bytes((len(overlays),)))
+            for ov in overlays:
+                op = (ov.light & 0xF) << 4 | (ov.opacity & 0xF) << 11
+                ref = b''
+                if not ov.is_water:
+                    op |= _OV_NOT_WATER
+                    new, ref = self._state_ref(ov.state)
+                    if new:
+                        op |= _OV_NEW_STATE
+                        any_new = True
+                body.append(struct.pack('>I', op) + ref)
+        if biome is not None:
+            par |= _HAS_BIOME
+            index = self.biomes.get(biome)
+            if index is None:
+                self.biomes[biome] = len(self.biomes)
+                par |= _NEW_BIOME
+                any_new = True
+                body.append(_string_bytes(biome))
+            else:
+                body.append(struct.pack('>I', index))
+
+        out = struct.pack('>I', par) + b''.join(body)
+        if not any_new:
+            self.cache[id(pixel)] = out
+        return out
 
 
 def serialize_region(region: Region) -> bytes:
+    """Serialize to region.xaero contents, always as the current version."""
+    out = [struct.pack('>BHH', 255, MAJOR, MINOR)]
+    writer = _PixelWriter()
+    chunks = region.chunks
+    for tx, tz in sorted({pos[:2] for pos in chunks}):
+        out.append(bytes((tx << 4 | tz,)))
+        for cx in range(4):
+            for cz in range(4):
+                chunk = chunks.get((tx, tz, cx, cz))
+                if chunk is None:
+                    out.append(b'\xff\xff\xff\xff')
+                    continue
+                out.extend(map(writer.write, chunk.pixels))
+                out.append(struct.pack('>BiB', chunk.interp_ver & 0xFF,
+                                       chunk.cave_start, chunk.cave_depth & 0xFF))
+    return b''.join(out)
+
+
+def chunk_fingerprint(chunk: Chunk) -> str:
+    """Short hash of what a chunk looks like, independent of file palettes."""
+    writer = _PixelWriter()
+    h = hashlib.blake2b(digest_size=8)
+    for pixel in chunk.pixels:
+        h.update(writer.write(pixel))
+    return h.hexdigest()
+
+
+# ── Files ─────────────────────────────────────────────────────────────────────
+
+def read_region_zip(source) -> Region:
+    """Read a region from a path or from the raw bytes of a .zip."""
+    if isinstance(source, (bytes, bytearray)):
+        source = io.BytesIO(source)
+    try:
+        with zipfile.ZipFile(source) as zf:
+            info = zf.getinfo('region.xaero')
+            if info.file_size > MAX_REGION_BYTES:
+                raise RegionError('region is unreasonably large')
+            data = zf.read(info)
+    except KeyError:
+        raise RegionError('zip does not contain region.xaero') from None
+    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError) as e:
+        raise RegionError(f'not a valid zip file ({e})') from e
+    return parse_region(data)
+
+
+def region_zip_bytes(region: Region) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr('region.xaero', serialize_region(region))
+    return buf.getvalue()
+
+
+def write_region(region: Region, path):
+    """Write a region .zip. The old file stays intact if anything goes wrong."""
+    path = os.fspath(path)
+    tmp = path + '.tmp'
+    with open(tmp, 'wb') as f:
+        f.write(region_zip_bytes(region))
+    os.replace(tmp, path)
+
+
+# ── Merge ─────────────────────────────────────────────────────────────────────
+
+class MergeResult(NamedTuple):
+    added: int      # chunks base did not have
+    updated: int    # chunks replaced with the patch's version
+    kept: int       # chunks that differ, where base's version was kept
+
+
+def merge_into(base: Region, patch: Region,
+               take_patch: Callable[[ChunkPos, Chunk, Chunk], bool]) -> MergeResult:
     """
-    Mirrors serializeRegionImpl() from RegionTools.cpp.
-    Always outputs at version 7.8 regardless of input version.
+    Merge patch into base. Missing chunks are always added. Where both have a
+    chunk that looks different, take_patch(pos, base_chunk, patch_chunk) decides.
     """
-    buf = bytearray()
-
-    # header: 255 + major(uint16) + minor(uint16)
-    buf.append(255)
-    buf += struct.pack('>HH', _MAJOR, _MINOR)
-    # Note: is115not114 byte is NOT written here (only emitted when major==2, minor>=5)
-
-    state_pal = []   # list of (name, props) already written
-    biome_pal = []   # list of stripped biome names already written
-
-    for tile_x in range(8):
-        for tile_z in range(8):
-            tile = region.tile_chunks[tile_x][tile_z]
-            if tile.chunks is None:
-                continue
-
-            # tile coordinate byte: bits [0:4] = tileZ, bits [4:8] = tileX  (LSB-first)
-            bw = BitWriter()
-            bw.write(tile_z, 4)
-            bw.write(tile_x, 4)
-            buf.append(bw.as_u8())
-
-            for cx in range(4):
-                for cz in range(4):
-                    chunk = tile.chunks[cx][cz]
-                    if chunk.pixels is None:
-                        buf += struct.pack('>i', -1)
-                        continue
-
-                    for px in range(16):
-                        for pz in range(16):
-                            pixel    = chunk.pixels[px][pz]
-                            name     = pixel.name
-                            props    = pixel.props
-                            is_grass = _strip(name) == 'grass_block'
-
-                            # ── state palette lookup ───────────────────────────
-                            state_in_pal  = is_grass
-                            state_pal_idx = 0
-                            if not is_grass:
-                                for i, entry in enumerate(state_pal):
-                                    if _state_eq(entry, (name, props)):
-                                        state_in_pal  = True
-                                        state_pal_idx = i
-                                        break
-
-                            # ── biome palette lookup ───────────────────────────
-                            biome        = pixel.biome
-                            biome_in_pal = (biome is None)
-                            biome_pal_idx = 0
-                            if biome is not None:
-                                for i, b in enumerate(biome_pal):
-                                    if b == biome:
-                                        biome_in_pal  = True
-                                        biome_pal_idx = i
-                                        break
-
-                            # ── parameters BitWriter<uint32> ──────────────────
-                            # Layout (LSB-first):
-                            #  0     not_grass
-                            #  1     has_overlays
-                            #  2-3   ColorType::NONE (0)
-                            #  4-5   0  (slope/unused – skip)
-                            #  6     0  (heightInParameters stored as !true)
-                            #  7     0  (implicit after skipToNextByte)
-                            #  8-11  light
-                            # 12-19  height & 0xFF   (low byte)
-                            # 20     has_biome
-                            # 21     new_state_palette_entry
-                            # 22     new_biome_palette_entry
-                            # 23     0  (biome_as_int = false)
-                            # 24     top_height_differs
-                            # 25-28  (height >> 8) & 0xF  (high nibble)
-                            pw = BitWriter()
-                            pw.write(0 if is_grass else 1, 1)
-                            pw.write(1 if pixel.overlays else 0, 1)
-                            pw.write(0, 2)   # ColorType::NONE
-                            pw.skip(2)       # slope / unused
-                            pw.write(0, 1)   # heightInParameters = true (stored inverted)
-                            pw.skip_to_next_byte()
-                            pw.write(pixel.light & 0xF, 4)
-                            pw.write(pixel.height & 0xFF, 8)
-                            pw.write(1 if biome is not None else 0, 1)
-                            pw.write(0 if state_in_pal else 1, 1)
-                            pw.write(0 if biome_in_pal else 1, 1)
-                            pw.write(0, 1)   # biome_as_int = false
-                            pw.write(1 if pixel.top_height is not None else 0, 1)
-                            pw.write((pixel.height >> 8) & 0xF, 4)
-                            buf += struct.pack('>I', pw.as_u32())
-
-                            # ── state ──────────────────────────────────────────
-                            if not is_grass:
-                                if state_in_pal:
-                                    buf += struct.pack('>I', state_pal_idx)
-                                else:
-                                    write_block_nbt(buf, name, props)
-                                    state_pal.append((name, props))
-
-                            # ── top_height ─────────────────────────────────────
-                            if pixel.top_height is not None:
-                                buf.append(pixel.top_height & 0xFF)
-
-                            # ── overlays ───────────────────────────────────────
-                            if pixel.overlays:
-                                buf.append(len(pixel.overlays) & 0xFF)
-                                for ov in pixel.overlays:
-                                    on, op2  = ov.name, ov.props
-                                    is_water = _strip(on) == 'water'
-                                    has_opa  = ov.opacity is not None
-
-                                    ov_in_pal  = is_water
-                                    ov_pal_idx = 0
-                                    if not is_water:
-                                        for i, entry in enumerate(state_pal):
-                                            if _state_eq(entry, (on, op2)):
-                                                ov_in_pal  = True
-                                                ov_pal_idx = i
-                                                break
-
-                                    # overlay parameters BitWriter<uint32>
-                                    # 0   not_water
-                                    # 1   legacy_opacity = false
-                                    # 2   custom_color = false
-                                    # 3   has_opacity
-                                    # 4-7  light
-                                    # 8-9  ColorType::NONE
-                                    # 10  new_overlay_state
-                                    # 11-14 opacity (if has_opacity)
-                                    opw = BitWriter()
-                                    opw.write(0 if is_water else 1, 1)
-                                    opw.write(0, 1)   # legacy_opacity
-                                    opw.write(0, 1)   # custom_color
-                                    opw.write(1 if has_opa else 0, 1)
-                                    opw.write(ov.light & 0xF, 4)
-                                    opw.write(0, 2)   # ColorType::NONE
-                                    opw.write(0 if ov_in_pal else 1, 1)
-                                    if has_opa:
-                                        opw.write(ov.opacity & 0xF, 4)
-                                    buf += struct.pack('>I', opw.as_u32())
-
-                                    if not is_water:
-                                        if ov_in_pal:
-                                            buf += struct.pack('>I', ov_pal_idx)
-                                        else:
-                                            write_block_nbt(buf, on, op2)
-                                            state_pal.append((on, op2))
-
-                            # ── biome ──────────────────────────────────────────
-                            if biome is not None:
-                                if biome_in_pal:
-                                    buf += struct.pack('>I', biome_pal_idx)
-                                else:
-                                    _write_mutf(buf, f'minecraft:{biome}')
-                                    biome_pal.append(biome)
-
-                    # chunk metadata – always written at v7.8 (mirrors minor>=4/6/7 guards)
-                    buf.append(chunk.chunk_interp_ver & 0xFF)
-                    buf += struct.pack('>i', chunk.cave_start)
-                    buf.append(chunk.cave_depth & 0xFF)
-
-    return bytes(buf)
+    added = updated = kept = 0
+    for pos, theirs in patch.chunks.items():
+        ours = base.chunks.get(pos)
+        if ours is None:
+            base.chunks[pos] = theirs
+            added += 1
+        elif ours.pixels == theirs.pixels:
+            continue
+        elif take_patch(pos, ours, theirs):
+            base.chunks[pos] = theirs
+            updated += 1
+        else:
+            kept += 1
+    return MergeResult(added, updated, kept)
 
 
-# ── Write region ──────────────────────────────────────────────────────────────
-
-def write_region(region: Region, path: str):
-    """
-    Mirrors writeRegion() + packRegionImpl().
-    Creates a .zip containing region.xaero with DEFLATE compression.
-    """
-    data = serialize_region(region)
-    with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr('region.xaero', data)
+def merge_copy(base: Region, patch: Region) -> MergeResult:
+    """Patch wins wherever both have a chunk."""
+    return merge_into(base, patch, lambda pos, ours, theirs: True)
 
 
-# ── Utilities ─────────────────────────────────────────────────────────────────
+def merge_copy_additive(base: Region, patch: Region) -> MergeResult:
+    """Base wins wherever both have a chunk; patch only fills gaps."""
+    return merge_into(base, patch, lambda pos, ours, theirs: False)
+
 
 def count_chunks(region: Region) -> int:
-    """Mirrors countChunks() in XaeroMerger.cpp."""
-    count = 0
-    for tx in range(8):
-        for tz in range(8):
-            tile = region.tile_chunks[tx][tz]
-            if tile.chunks is None:
-                continue
-            for cx in range(4):
-                for cz in range(4):
-                    if tile.chunks[cx][cz].pixels is not None:
-                        count += 1
-    return count
+    return len(region.chunks)
 
 
-# ── Entry point ───────────────────────────────────────────────────────────────
+# ── Command line ──────────────────────────────────────────────────────────────
 
 def main():
-    parser = argparse.ArgumentParser(
-        description='Merge two Xaero map region files. Patch chunks overwrite base chunks.'
-    )
-    parser.add_argument('--base',   required=True, help='Base region file (.zip)')
-    parser.add_argument('--patch',  required=True, help='Patch region file (.zip)')
-    parser.add_argument('--output', required=True, help='Output file (.zip)')
-    args = parser.parse_args()
+    ap = argparse.ArgumentParser(description="Merge two Xaero's World Map region files.")
+    ap.add_argument('--base',   required=True, help='first region .zip')
+    ap.add_argument('--patch',  required=True, help='second region .zip')
+    ap.add_argument('--output', required=True, help='where to write the merged .zip')
+    ap.add_argument('--keep-base', action='store_true',
+                    help='where both files have a chunk, keep the one from --base '
+                         '(default: the one from --patch)')
+    args = ap.parse_args()
 
-    print(f'Parsing base: {args.base}')
-    with zipfile.ZipFile(args.base) as zf:
-        base_data = zf.read('region.xaero')
-    base = parse_region(base_data)
-    base_chunks = count_chunks(base)
-    print(f'  Populated chunks: {base_chunks}/512')
-
-    print(f'Parsing patch: {args.patch}')
-    with zipfile.ZipFile(args.patch) as zf:
-        patch_data = zf.read('region.xaero')
-    patch = parse_region(patch_data)
-    patch_chunks = count_chunks(patch)
-    print(f'  Populated chunks: {patch_chunks}/512')
-
-    print('Merging (patch overwrites base where both have data)...')
-    merge_copy(base, patch)
-    merged_chunks = count_chunks(base)
-    print(f'  Result chunks:    {merged_chunks}/512')
-    print(f'  New from patch:   {merged_chunks - base_chunks}')
-
-    print(f'Writing: {args.output}')
-    write_region(base, args.output)
-    print('Done.')
+    try:
+        base = read_region_zip(args.base)
+        patch = read_region_zip(args.patch)
+        print(f'Base:   {count_chunks(base)}/1024 chunks')
+        print(f'Patch:  {count_chunks(patch)}/1024 chunks')
+        merge = merge_copy_additive if args.keep_base else merge_copy
+        result = merge(base, patch)
+        write_region(base, args.output)
+    except (RegionError, OSError) as e:
+        sys.exit(f'Error: {e}')
+    print(f'Merged: {count_chunks(base)}/1024 chunks '
+          f'({result.added} added, {result.updated} replaced, {result.kept} conflicts kept from base)')
 
 
 if __name__ == '__main__':
